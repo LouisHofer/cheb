@@ -1,0 +1,9 @@
+__pycache__/
+*.py[cod]
+*.so
+*.whl
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+ntt_cheb_kernel.c
