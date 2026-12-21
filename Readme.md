@@ -1,3 +1,5 @@
+Dies ist eine geschriebene Library um mittels ntt thschebyscheff
+
 use
 pip install cython numpy
 

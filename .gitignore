@@ -7,3 +7,4 @@ build/
 dist/
 .pytest_cache/
 ntt_cheb_kernel.c
+*cheb.c
