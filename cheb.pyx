@@ -24,12 +24,17 @@ cdef object _CRT_B0 = (_CRT_M // _CRT_M0) * pow(_CRT_M // _CRT_M0, -1, _CRT_M0)
 cdef object _CRT_B1 = (_CRT_M // _CRT_M1) * pow(_CRT_M // _CRT_M1, -1, _CRT_M1)
 cdef object _CRT_B2 = (_CRT_M // _CRT_M2) * pow(_CRT_M // _CRT_M2, -1, _CRT_M2)
 cdef object _TEN = 10
+cdef uint64_t _U32_LIMIT = (<uint64_t>1) << 32
+cdef uint64_t _U32_MAX = _U32_LIMIT - 1
+cdef object _U32_LIMIT_OBJ = int(_U32_LIMIT)
 
 # ---------------------------------------------------------------------------
 # 1. NTT / Modulare Arithmetik (mit nogil + OpenMP für die 3 CRT-Module)
 # ---------------------------------------------------------------------------
 
 cdef inline uint64_t mod_pow(uint64_t base, uint64_t exp, uint64_t mod) noexcept nogil:
+    if mod <= 1:
+        return 0
     cdef uint64_t res = 1
     base %= mod
     while exp > 0:
@@ -96,7 +101,13 @@ cdef int poly_mult_mod_nogil(
     uint64_t g,
     uint64_t* out_ptr,
 ) noexcept nogil:
-    """Multipliziert zwei Polynome modulo mod ohne GIL. Rueckgabe 0 bei Erfolg, -1 bei OOM."""
+    """Multipliziert zwei Polynome modulo mod ohne GIL. Rueckgabe 0 bei Erfolg, -1 bei OOM, -2 bei mod == 0."""
+    if mod == 0:
+        return -2
+    if mod == 1:
+        if target > 0:
+            memset(out_ptr, 0, target * sizeof(uint64_t))
+        return 0
     cdef uint64_t* fa = <uint64_t*>malloc(n * sizeof(uint64_t))
     cdef uint64_t* fb = <uint64_t*>malloc(n * sizeof(uint64_t))
     if fa == NULL or fb == NULL:
@@ -131,32 +142,53 @@ cdef int poly_mult_mod_nogil(
     return 0
 
 
-def ntt_cy(object a_seq, uint64_t mod, uint64_t g, bint invert=False):
+def ntt_cy(object a_seq, object mod, uint64_t g, bint invert=False):
     """Iterative Cooley-Tukey NTT im endlichen Koerper F_mod."""
+    cdef object mod_obj = int(mod)
+    if mod_obj == 0:
+        raise ValueError("mod muss != 0 sein.")
+    if mod_obj < 0 or mod_obj >= _U32_LIMIT_OBJ:
+        raise ValueError("mod muss im Bereich [1, 2^32 - 1] liegen (uint64-Ueberlaufsschutz).")
+    cdef uint64_t mod_u64 = <uint64_t>mod_obj
+
     cdef Py_ssize_t n = len(a_seq)
     if n == 0:
         return np.empty(0, dtype=np.uint64)
+    if (n & (n - 1)) != 0:
+        raise ValueError("Laenge von a_seq muss eine Zweierpotenz sein.")
+    if mod_u64 == 1:
+        return np.zeros(n, dtype=np.uint64)
     if n == 1:
-        return np.array([(<uint64_t>int(a_seq[0])) % mod], dtype=np.uint64)
+        return np.array([<uint64_t>(int(a_seq[0]) % mod_obj)], dtype=np.uint64)
 
     cdef cnp.ndarray[cnp.uint64_t, ndim=1] out = np.empty(n, dtype=np.uint64)
     cdef uint64_t[::1] out_view = out
     cdef Py_ssize_t i
     for i in range(n):
-        out_view[i] = (<uint64_t>int(a_seq[i])) % mod
+        out_view[i] = <uint64_t>(int(a_seq[i]) % mod_obj)
 
-    ntt_inplace_nogil(&out_view[0], n, mod, g, invert)
+    ntt_inplace_nogil(&out_view[0], n, mod_u64, g, invert)
     return out
 
 
-def poly_mult_mod(object a_seq, object b_seq, uint64_t mod, uint64_t g):
+def poly_mult_mod(object a_seq, object b_seq, object mod, uint64_t g):
     """Multipliziert zwei Polynome exakt modulo mod mittels NTT."""
+    cdef object mod_obj = int(mod)
+    if mod_obj == 0:
+        raise ValueError("mod muss != 0 sein.")
+    if mod_obj < 0 or mod_obj >= _U32_LIMIT_OBJ:
+        raise ValueError("mod muss im Bereich [1, 2^32 - 1] liegen (uint64-Ueberlaufsschutz).")
+    cdef uint64_t mod_u64 = <uint64_t>mod_obj
+
     cdef Py_ssize_t na = len(a_seq)
     cdef Py_ssize_t nb = len(b_seq)
     if na == 0 or nb == 0:
         return np.empty(0, dtype=np.uint64)
 
     cdef Py_ssize_t target = na + nb - 1
+    if mod_u64 == 1:
+        return np.zeros(target, dtype=np.uint64)
+
     cdef Py_ssize_t n = 1
     while n < target:
         n <<= 1
@@ -167,15 +199,17 @@ def poly_mult_mod(object a_seq, object b_seq, uint64_t mod, uint64_t g):
     cdef uint64_t[::1] bv = b_arr
     cdef Py_ssize_t i
     for i in range(na):
-        av[i] = (<uint64_t>int(a_seq[i])) % mod
+        av[i] = <uint64_t>(int(a_seq[i]) % mod_obj)
     for i in range(nb):
-        bv[i] = (<uint64_t>int(b_seq[i])) % mod
+        bv[i] = <uint64_t>(int(b_seq[i]) % mod_obj)
 
     cdef cnp.ndarray[cnp.uint64_t, ndim=1] res = np.empty(target, dtype=np.uint64)
     cdef uint64_t[::1] rv = res
-    cdef int rc = poly_mult_mod_nogil(&av[0], na, &bv[0], nb, n, target, mod, g, &rv[0])
-    if rc != 0:
+    cdef int rc = poly_mult_mod_nogil(&av[0], na, &bv[0], nb, n, target, mod_u64, g, &rv[0])
+    if rc == -1:
         raise MemoryError("Speicherallokation in poly_mult_mod fehlgeschlagen.")
+    if rc != 0:
+        raise ValueError(f"Ungueltiger Aufruf von poly_mult_mod (Fehlercode {rc}).")
     return res
 
 
@@ -263,6 +297,12 @@ def ntt_crt_mult_festkomma_cy(object x_int, object y_int, Py_ssize_t stellen):
 
 def bbp_s_cy(uint64_t j, uint64_t d):
     """Berechnet S_j(d) fuer die BBP-Formel."""
+    if j == 0:
+        raise ValueError("j muss >= 1 sein (sonst Division durch 0 bei k == 0).")
+    if j > _U32_MAX:
+        raise ValueError("j muss <= 2^32 - 1 sein (uint64-Ueberlaufsschutz in mod_pow).")
+    if d > (_U32_MAX - j) // 8:
+        raise ValueError("d zu gross: 8 * d + j muss < 2^32 bleiben (uint64-Ueberlaufsschutz in mod_pow).")
     cdef double s_val = 0.0
     cdef uint64_t k, r
     cdef double new_term
